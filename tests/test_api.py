@@ -286,3 +286,20 @@ def test_memory_fts_search_and_conversation_fork_export(test_client: TestClient)
     assert exp_md.status_code == 200
     assert "# Coffee Notes" in exp_md.text
     assert "Always answer concisely." in exp_md.text
+
+
+def test_dashboard_and_request_logs(test_client: TestClient) -> None:
+    dash = test_client.get("/")
+    assert dash.status_code == 200
+    assert "text/html" in dash.headers["content-type"]
+    assert "duckai-gateway" in dash.text
+
+    test_client.get("/health")
+    logs = test_client.get("/v1/logs")
+    assert logs.status_code == 200
+    assert logs.json()["count"] >= 1
+    assert any(item["path"] == "/health" for item in logs.json()["data"])
+
+    cleared = test_client.delete("/v1/logs")
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared"] is True

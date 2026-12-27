@@ -18,6 +18,7 @@ python app.py
 ```
 
 Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+Built-in web console: `http://127.0.0.1:8000/` (models, 17-category FTS5 memory manager, chat playground with fork/export, and live request logs — zero build step)
 
 ### Docker
 
@@ -36,6 +37,7 @@ pytest
 ## Files
 
 - `app.py` — FastAPI server + SQLite storage (`duckapi.db` created automatically on startup)
+- `dashboard.html` — Single-file dark console served at `GET /` (no Node/npm build step)
 - `duckai_client.py` — Underlying `requests.Session` Duck.ai client, model catalog, and memory categories
 - `tests/test_api.py` — Pytest suite (isolated SQLite DB, mocked upstream)
 - `Dockerfile` / `pyproject.toml` / `.github/workflows/ci.yml` — Packaging, containerization, and CI
@@ -44,7 +46,9 @@ pytest
 ## Endpoints
 
 ### System & Metadata
-- `GET /health` — Server health and whether `DUCKAI_VQD_HASH_1` / `DUCKAI_AUTH_TOKEN` are set
+- `GET /` — Built-in web dashboard (Playground, Models, Memory, Request Log)
+- `GET /health` — Server health and whether `DUCKAI_VQD_HASH_1` / `DUCKAI_AUTH_TOKEN` / `DUCKAPI_API_KEY` are set
+- `GET /v1/logs` / `DELETE /v1/logs` — Inspect or clear the in-memory ring buffer of the last 150 requests
 - `GET /v1/models?tier=free` — Model catalog (omit `tier` to list all 10 models; filter by `free`, `plus`, `pro`, `internal`)
 - `GET /v1/country` — Proxies Duck.ai `GET /country.json`
 - `GET /v1/capabilities` — Proxies Duck.ai `GET /duckchat/v1/capabilities`

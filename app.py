@@ -22,13 +22,14 @@ import os
 import sqlite3
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from duckai_client import (
@@ -43,6 +44,8 @@ from duckai_client import (
 )
 
 DB_PATH = Path(__file__).resolve().parent / "duckapi.db"
+DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
+REQUEST_LOGS: deque[dict[str, Any]] = deque(maxlen=150)
 
 app = FastAPI(
     title="Duck.ai Local API",
@@ -119,8 +122,21 @@ async def request_id_middleware(request: Request, call_next):
                     },
                     headers={"X-Request-ID": req_id},
                 )
+    start = time.perf_counter()
     response = await call_next(request)
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
     response.headers["X-Request-ID"] = req_id
+    if request.url.path != "/v1/logs":
+        REQUEST_LOGS.appendleft(
+            {
+                "ts": time.time(),
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "latency_ms": elapsed_ms,
+                "request_id": req_id,
+            }
+        )
     return response
 
 
@@ -382,6 +398,25 @@ class AnthropicMessageRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Health & upstream metadata routes
 # ---------------------------------------------------------------------------
+
+@app.get("/", include_in_schema=False)
+def dashboard() -> FileResponse:
+    if not DASHBOARD_PATH.is_file():
+        raise HTTPException(status_code=404, detail="dashboard.html not found")
+    return FileResponse(DASHBOARD_PATH, media_type="text/html; charset=utf-8")
+
+
+@app.get("/v1/logs")
+def get_request_logs(limit: int = Query(default=50, ge=1, le=150)) -> dict[str, Any]:
+    items = list(REQUEST_LOGS)[:limit]
+    return {"count": len(items), "data": items}
+
+
+@app.delete("/v1/logs")
+def clear_request_logs() -> dict[str, Any]:
+    REQUEST_LOGS.clear()
+    return {"cleared": True}
+
 
 @app.get("/health")
 def health() -> dict[str, Any]:
