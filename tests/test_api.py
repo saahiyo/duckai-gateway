@@ -234,3 +234,55 @@ def test_openai_streaming_and_anthropic_messages(
     assert "event: content_block_delta" in anth_stream.text
     assert "Echo: pong" in anth_stream.text
     assert "event: message_stop" in anth_stream.text
+
+
+def test_memory_fts_search_and_conversation_fork_export(test_client: TestClient) -> None:
+    # Memory FTS5 search
+    m1 = test_client.post("/v1/memory", json={"category": "food", "text": "Loves Alphonso mangoes"})
+    m2 = test_client.post("/v1/memory", json={"category": "food", "text": "Drinks filter coffee"})
+    assert m1.status_code == 201 and m2.status_code == 201
+
+    hits = test_client.get("/v1/memory/search?q=mangoes")
+    assert hits.status_code == 200
+    assert hits.json()["count"] == 1
+    assert "mangoes" in hits.json()["data"][0]["text"]
+
+    # Special FTS5 syntax gracefully falls back to LIKE
+    fallback = test_client.get("/v1/memory/search?q=filter")
+    assert fallback.status_code == 200
+    assert fallback.json()["count"] == 1
+
+    # Conversation system prompt, search, fork, and export
+    created = test_client.post(
+        "/v1/conversations",
+        json={
+            "model": "gpt-6-luna",
+            "title": "Coffee Notes",
+            "system_prompt": "Always answer concisely.",
+        },
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+    assert created.json()["system_prompt"] == "Always answer concisely."
+
+    found = test_client.get("/v1/conversations/search?q=Coffee")
+    assert found.status_code == 200
+    assert found.json()["count"] == 1
+
+    forked = test_client.post(
+        f"/v1/conversations/{cid}/fork",
+        json={"model": "claude-haiku-5-5"},
+    )
+    assert forked.status_code == 201
+    assert forked.json()["forked_from"] == cid
+    assert forked.json()["model"] == "claude-haiku-5-5"
+    assert forked.json()["title"] == "Coffee Notes (fork)"
+
+    exp_json = test_client.get(f"/v1/conversations/{cid}/export?format=json")
+    assert exp_json.status_code == 200
+    assert exp_json.json()["id"] == cid
+
+    exp_md = test_client.get(f"/v1/conversations/{cid}/export?format=markdown")
+    assert exp_md.status_code == 200
+    assert "# Coffee Notes" in exp_md.text
+    assert "Always answer concisely." in exp_md.text

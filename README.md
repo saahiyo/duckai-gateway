@@ -53,18 +53,22 @@ pytest
 ### Persistent Memory (local SQLite + upstream proxy)
 - `GET /v1/memory/categories` — All 17 Duck.ai memory categories, caps, and injection rules
 - `GET /v1/memory` — List stored local memory items
+- `GET /v1/memory/search?q=...` — Full-text search across memories (SQLite FTS5 with `LIKE` fallback)
 - `POST /v1/memory` — Create a memory item (`{"category": "food", "text": "Likes mangoes"}`)
 - `DELETE /v1/memory/{memory_id}` — Delete a memory item
 - `POST /v1/memory/check` — Proxies Duck.ai `POST /duckchat/v1/memory/check` (returns `404 ERR_MEMORY_DISABLED` on free tier)
 - `POST /v1/memory/replace-check` — Proxies Duck.ai `POST /duckchat/v1/memory/replace-check` (returns `404 ERR_MEMORY_DISABLED` on free tier)
 
-### Conversations (multi-turn memory + model switching)
-- `POST /v1/conversations` — Create a conversation (`{"model": "gpt-6-luna", "reasoning_effort": "none"}`)
+### Conversations (multi-turn memory, system prompts, forking & export)
+- `POST /v1/conversations` — Create a conversation (`{"model": "gpt-6-luna", "reasoning_effort": "none", "system_prompt": "..."}`)
 - `GET /v1/conversations` — List saved conversations
+- `GET /v1/conversations/search?q=...` — Search conversations across titles, system prompts, and message history
 - `GET /v1/conversations/{id}` — Retrieve full message history
-- `PATCH /v1/conversations/{id}` — Switch `model`, `reasoning_effort`, or `title`
+- `PATCH /v1/conversations/{id}` — Switch `model`, `reasoning_effort`, `title`, or `system_prompt`
+- `POST /v1/conversations/{id}/fork` — Clone a conversation (optionally overriding `model`, `reasoning_effort`, `title`, or `system_prompt`)
+- `GET /v1/conversations/{id}/export?format=json|markdown` — Export full conversation as JSON or Markdown
 - `DELETE /v1/conversations/{id}` — Delete a conversation
-- `POST /v1/conversations/{id}/chat` — Send a message (resubmits full history + reasoning parts + local memories)
+- `POST /v1/conversations/{id}/chat` — Send a message (resubmits full history + system prompt + reasoning parts + local memories)
 
 ### OpenAI- & Anthropic-Compatible Chat
 - `POST /v1/chat/completions` — Accepts `model`, `messages`, optional `reasoning_effort`, `conversation_id`, `use_memories`, `vqd_hash`, and `stream` (`true` emits OpenAI SSE chunks ending in `[DONE]`)

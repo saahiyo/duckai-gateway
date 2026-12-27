@@ -28,7 +28,7 @@ from typing import Any, Iterator
 
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from duckai_client import (
@@ -181,12 +181,16 @@ def _init_db() -> None:
                 title TEXT,
                 model TEXT NOT NULL,
                 reasoning_effort TEXT NOT NULL,
+                system_prompt TEXT,
                 messages_json TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
             """
         )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "system_prompt" not in cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN system_prompt TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memories (
@@ -195,6 +199,22 @@ def _init_db() -> None:
                 text TEXT NOT NULL,
                 created_at REAL NOT NULL
             )
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                id UNINDEXED,
+                category,
+                text
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO memories_fts (id, category, text)
+            SELECT m.id, m.category, m.text FROM memories m
+            WHERE NOT EXISTS (SELECT 1 FROM memories_fts f WHERE f.id = m.id)
             """
         )
         conn.commit()
@@ -239,6 +259,7 @@ def _row_to_conversation_dict(row: sqlite3.Row) -> dict[str, Any]:
         "title": row["title"],
         "model": row["model"],
         "reasoning_effort": row["reasoning_effort"],
+        "system_prompt": row["system_prompt"] if "system_prompt" in row.keys() else None,
         "messages": json.loads(row["messages_json"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -295,12 +316,21 @@ class CreateConversationRequest(BaseModel):
     model: str = "gpt-6-luna"
     reasoning_effort: str | None = None
     title: str | None = None
+    system_prompt: str | None = None
 
 
 class UpdateConversationRequest(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
     title: str | None = None
+    system_prompt: str | None = None
+
+
+class ForkConversationRequest(BaseModel):
+    model: str | None = None
+    reasoning_effort: str | None = None
+    title: str | None = None
+    system_prompt: str | None = None
 
 
 class ConversationChatRequest(BaseModel):
@@ -435,6 +465,40 @@ def memory_categories() -> dict[str, Any]:
     }
 
 
+@app.get("/v1/memory/search")
+def search_memories(
+    q: str = Query(..., min_length=1, description="Search query (FTS5 with LIKE fallback)"),
+    category: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    with _db() as conn:
+        try:
+            sql = (
+                "SELECT m.id, m.category, m.text, m.created_at "
+                "FROM memories_fts f JOIN memories m ON f.id = m.id "
+                "WHERE memories_fts MATCH ?"
+            )
+            params: list[Any] = [q]
+            if category:
+                sql += " AND m.category = ?"
+                params.append(category)
+            sql += " ORDER BY m.created_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            like = f"%{q}%"
+            sql = "SELECT id, category, text, created_at FROM memories WHERE text LIKE ?"
+            params = [like]
+            if category:
+                sql += " AND category = ?"
+                params.append(category)
+            sql += " ORDER BY created_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
+    data = [dict(r) for r in rows]
+    return {"query": q, "count": len(data), "data": data}
+
+
 @app.get("/v1/memory")
 def list_memories() -> dict[str, Any]:
     items = _load_memories()
@@ -455,6 +519,7 @@ def create_memory(body: MemoryCreateRequest) -> dict[str, Any]:
     cat_items = [m for m in existing if m["category"] == body.category]
     if cat_meta["values"] == "one" and cat_items:
         with _db() as conn:
+            conn.execute("DELETE FROM memories_fts WHERE category = ?", (body.category,))
             conn.execute("DELETE FROM memories WHERE category = ?", (body.category,))
     elif len(cat_items) >= cat_meta["cap"]:
         raise HTTPException(
@@ -468,6 +533,10 @@ def create_memory(body: MemoryCreateRequest) -> dict[str, Any]:
             "INSERT INTO memories (id, category, text, created_at) VALUES (?, ?, ?, ?)",
             (mem_id, body.category, body.text, now),
         )
+        conn.execute(
+            "INSERT INTO memories_fts (id, category, text) VALUES (?, ?, ?)",
+            (mem_id, body.category, body.text),
+        )
     return {"id": mem_id, "category": body.category, "text": body.text, "created_at": now}
 
 
@@ -475,6 +544,7 @@ def create_memory(body: MemoryCreateRequest) -> dict[str, Any]:
 def delete_memory(memory_id: str) -> dict[str, Any]:
     with _db() as conn:
         cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        conn.execute("DELETE FROM memories_fts WHERE id = ?", (memory_id,))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail=f"Memory {memory_id!r} not found")
     return {"deleted": True, "id": memory_id}
@@ -514,16 +584,17 @@ def create_conversation(body: CreateConversationRequest) -> dict[str, Any]:
     with _db() as conn:
         conn.execute(
             """
-            INSERT INTO conversations (id, title, model, reasoning_effort, messages_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO conversations (id, title, model, reasoning_effort, system_prompt, messages_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (conv_id, body.title, body.model, effort, "[]", now, now),
+            (conv_id, body.title, body.model, effort, body.system_prompt, "[]", now, now),
         )
     return {
         "id": conv_id,
         "title": body.title,
         "model": body.model,
         "reasoning_effort": effort,
+        "system_prompt": body.system_prompt,
         "messages": [],
         "created_at": now,
         "updated_at": now,
@@ -534,11 +605,30 @@ def create_conversation(body: CreateConversationRequest) -> dict[str, Any]:
 def list_conversations() -> dict[str, Any]:
     with _db() as conn:
         rows = conn.execute(
-            "SELECT id, title, model, reasoning_effort, created_at, updated_at, "
+            "SELECT id, title, model, reasoning_effort, system_prompt, created_at, updated_at, "
             "json_array_length(messages_json) AS message_count "
             "FROM conversations ORDER BY updated_at DESC"
         ).fetchall()
     return {"count": len(rows), "data": [dict(r) for r in rows]}
+
+
+@app.get("/v1/conversations/search")
+def search_conversations(
+    q: str = Query(..., min_length=1),
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    like = f"%{q}%"
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, model, reasoning_effort, system_prompt, created_at, updated_at, "
+            "json_array_length(messages_json) AS message_count "
+            "FROM conversations "
+            "WHERE COALESCE(title, '') LIKE ? OR COALESCE(system_prompt, '') LIKE ? OR messages_json LIKE ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (like, like, like, limit),
+        ).fetchall()
+    data = [dict(r) for r in rows]
+    return {"query": q, "count": len(data), "data": data}
 
 
 @app.get("/v1/conversations/{conversation_id}")
@@ -555,13 +645,65 @@ def update_conversation(conversation_id: str, body: UpdateConversationRequest) -
         body.reasoning_effort if body.reasoning_effort is not None else row["reasoning_effort"],
     )
     title = body.title if body.title is not None else row["title"]
+    system_prompt = body.system_prompt if body.system_prompt is not None else row["system_prompt"]
     now = time.time()
     with _db() as conn:
         conn.execute(
-            "UPDATE conversations SET model = ?, reasoning_effort = ?, title = ?, updated_at = ? WHERE id = ?",
-            (model, effort, title, now, conversation_id),
+            "UPDATE conversations SET model = ?, reasoning_effort = ?, title = ?, system_prompt = ?, updated_at = ? WHERE id = ?",
+            (model, effort, title, system_prompt, now, conversation_id),
         )
     return _row_to_conversation_dict(_get_conversation_row(conversation_id))
+
+
+@app.post("/v1/conversations/{conversation_id}/fork", status_code=201)
+def fork_conversation(conversation_id: str, body: ForkConversationRequest | None = None) -> dict[str, Any]:
+    row = _get_conversation_row(conversation_id)
+    req = body or ForkConversationRequest()
+    model = req.model or row["model"]
+    effort = _validate_model_and_effort(
+        model,
+        req.reasoning_effort if req.reasoning_effort is not None else row["reasoning_effort"],
+    )
+    title = req.title if req.title is not None else (f"{row['title']} (fork)" if row["title"] else "Forked conversation")
+    system_prompt = req.system_prompt if req.system_prompt is not None else row["system_prompt"]
+    new_id = str(uuid.uuid4())
+    now = time.time()
+    with _db() as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (id, title, model, reasoning_effort, system_prompt, messages_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (new_id, title, model, effort, system_prompt, row["messages_json"], now, now),
+        )
+    forked = _row_to_conversation_dict(_get_conversation_row(new_id))
+    forked["forked_from"] = conversation_id
+    return forked
+
+
+@app.get("/v1/conversations/{conversation_id}/export", response_model=None)
+def export_conversation(
+    conversation_id: str,
+    format: str = Query(default="json", pattern="^(json|markdown)$"),
+) -> dict[str, Any] | PlainTextResponse:
+    conv = _row_to_conversation_dict(_get_conversation_row(conversation_id))
+    if format == "json":
+        return conv
+    lines = [
+        f"# {conv['title'] or 'Conversation'}",
+        "",
+        f"- **ID:** `{conv['id']}`",
+        f"- **Model:** `{conv['model']}`",
+        f"- **Reasoning Effort:** `{conv['reasoning_effort']}`",
+    ]
+    if conv.get("system_prompt"):
+        lines.extend(["", "## System Prompt", "", conv["system_prompt"]])
+    lines.extend(["", "## Messages", ""])
+    for msg in conv["messages"]:
+        role = str(msg.get("role", "user")).capitalize()
+        text = _extract_text(msg.get("content", ""))
+        lines.extend([f"### {role}", "", text, ""])
+    return PlainTextResponse("\n".join(lines), media_type="text/markdown; charset=utf-8")
 
 
 @app.delete("/v1/conversations/{conversation_id}")
@@ -600,6 +742,11 @@ def conversation_chat(conversation_id: str, body: ConversationChatRequest) -> di
     conv = DuckAIConversation(model=model, reasoning_effort=effort, memories=memories)
     conv.messages = json.loads(row["messages_json"])
     conv.title = row["title"]
+    sys_prompt = row["system_prompt"] if "system_prompt" in row.keys() else None
+    injected_sys = False
+    if sys_prompt and not conv.messages:
+        conv.messages.append({"role": "user", "content": [{"type": "text", "text": f"[system]\n{sys_prompt}"}]})
+        injected_sys = True
 
     try:
         result = client.chat(
@@ -616,6 +763,7 @@ def conversation_chat(conversation_id: str, body: ConversationChatRequest) -> di
         raise HTTPException(status_code=status, detail=str(exc)) from exc
 
     now = time.time()
+    persisted_messages = conv.messages[1:] if injected_sys else conv.messages
     with _db() as conn:
         conn.execute(
             """
@@ -623,7 +771,7 @@ def conversation_chat(conversation_id: str, body: ConversationChatRequest) -> di
             SET title = ?, model = ?, reasoning_effort = ?, messages_json = ?, updated_at = ?
             WHERE id = ?
             """,
-            (conv.title, conv.model, conv.reasoning_effort, json.dumps(conv.messages), now, conversation_id),
+            (conv.title, conv.model, conv.reasoning_effort, json.dumps(persisted_messages), now, conversation_id),
         )
 
     return {
