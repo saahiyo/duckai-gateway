@@ -16,7 +16,9 @@ This server does NOT compute, solve, or bypass that challenge. Pass a valid
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import sqlite3
 import time
 import uuid
@@ -25,7 +27,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from duckai_client import (
@@ -43,10 +46,126 @@ DB_PATH = Path(__file__).resolve().parent / "duckapi.db"
 
 app = FastAPI(
     title="Duck.ai Local API",
-    version="0.1.0",
-    description="Local FastAPI wrapper for Duck.ai chat, models, and memory.",
+    version="0.2.0",
+    description="Local FastAPI gateway for Duck.ai with OpenAI & Anthropic protocol parity, SQLite conversations, and memory.",
 )
 client = DuckAIClient()
+
+
+def _load_local_env(key: str) -> str | None:
+    """Read an optional setting from os.environ first, then local .env."""
+    env_val = os.environ.get(key)
+    if env_val:
+        return env_val.strip()
+    env_file = Path(__file__).resolve().parent / ".env"
+    if env_file.is_file():
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                val = v.strip().strip('"').strip("'")
+                return val or None
+    return None
+
+
+def _configured_api_key() -> str | None:
+    return _load_local_env("DUCKAPI_API_KEY")
+
+
+def _error_type_for_status(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code == 418:
+        return "challenge_error"
+    if 400 <= status_code < 500:
+        return "invalid_request_error"
+    return "api_error"
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    req_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex}"
+    request.state.request_id = req_id
+    if request.url.path.startswith("/v1/"):
+        expected = _configured_api_key()
+        if expected:
+            auth_header = request.headers.get("authorization", "")
+            supplied = ""
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+            elif request.headers.get("x-api-key"):
+                supplied = request.headers.get("x-api-key", "").strip()
+            if not supplied or not hmac.compare_digest(supplied, expected):
+                msg = "Invalid or missing API key. Provide Authorization: Bearer <key> or x-api-key header."
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": msg,
+                        "error": {
+                            "message": msg,
+                            "type": "authentication_error",
+                            "code": "authentication_error",
+                            "param": None,
+                        },
+                        "request_id": req_id,
+                    },
+                    headers={"X-Request-ID": req_id},
+                )
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = req_id
+    return response
+
+
+@app.exception_handler(HTTPException)
+async def standardized_http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    req_id = getattr(request.state, "request_id", None)
+    if isinstance(exc.detail, dict):
+        message = str(exc.detail.get("message") or exc.detail)
+        code = exc.detail.get("error") or str(exc.status_code)
+    else:
+        message = str(exc.detail)
+        code = _error_type_for_status(exc.status_code)
+    payload: dict[str, Any] = {
+        "detail": exc.detail,
+        "error": {
+            "message": message,
+            "type": _error_type_for_status(exc.status_code),
+            "code": code,
+            "param": None,
+        },
+    }
+    if req_id:
+        payload["request_id"] = req_id
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=payload,
+        headers={"X-Request-ID": req_id} if req_id else None,
+    )
+
+
+def _require_api_key(request: Request) -> None:
+    expected = _configured_api_key()
+    if not expected:
+        return
+    auth_header = request.headers.get("authorization", "")
+    supplied = ""
+    if auth_header.lower().startswith("bearer "):
+        supplied = auth_header[7:].strip()
+    elif request.headers.get("x-api-key"):
+        supplied = request.headers.get("x-api-key", "").strip()
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key. Provide Authorization: Bearer <key> or x-api-key header.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +333,20 @@ class ChatCompletionRequest(BaseModel):
     can_use_tools: bool = True
     can_use_web_search: bool | None = None
     vqd_hash: str | None = None
+    stream: bool = False
+
+
+class AnthropicMessageRequest(BaseModel):
+    model: str = "claude-haiku-5-5"
+    messages: list[dict[str, Any]]
+    max_tokens: int = 1024
+    system: str | list[dict[str, Any]] | None = None
+    reasoning_effort: str | None = None
+    use_memories: bool = True
+    can_use_tools: bool = True
+    can_use_web_search: bool | None = None
+    vqd_hash: str | None = None
+    stream: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +359,7 @@ def health() -> dict[str, Any]:
         "ok": True,
         "has_vqd_hash": bool(client.vqd_hash),
         "has_auth_token": bool(client.auth_token),
+        "api_key_required": bool(_configured_api_key()),
         "models_count": len(MODELS),
         "memory_categories_count": len(MEMORY_CATEGORIES),
     }
@@ -507,8 +641,83 @@ def conversation_chat(conversation_id: str, body: ConversationChatRequest) -> di
 # OpenAI-compatible chat completions route
 # ---------------------------------------------------------------------------
 
-@app.post("/v1/chat/completions")
-def chat_completions(body: ChatCompletionRequest) -> dict[str, Any]:
+def _extract_text(content: Any) -> str:
+    """Extract plain text from a string or list of content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _openai_sse_stream(cmpl_id: str, created: int, model: str, text: str) -> Iterator[str]:
+    base = {"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model}
+    first = {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
+    yield f"data: {json.dumps(first)}\n\n"
+    if text:
+        chunk_size = 64
+        for i in range(0, len(text), chunk_size):
+            chunk = {
+                **base,
+                "choices": [{"index": 0, "delta": {"content": text[i : i + chunk_size]}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(chunk)}\n\n"
+    end = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    yield f"data: {json.dumps(end)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+def _anthropic_sse_stream(msg_id: str, model: str, text: str) -> Iterator[str]:
+    def emit(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    yield emit(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        },
+    )
+    yield emit(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    )
+    if text:
+        chunk_size = 64
+        for i in range(0, len(text), chunk_size):
+            yield emit(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text[i : i + chunk_size]},
+                },
+            )
+    yield emit("content_block_stop", {"type": "content_block_stop", "index": 0})
+    yield emit(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 0}},
+    )
+    yield emit("message_stop", {"type": "message_stop"})
+
+
+@app.post("/v1/chat/completions", response_model=None)
+def chat_completions(body: ChatCompletionRequest) -> dict[str, Any] | StreamingResponse:
     effort = _validate_model_and_effort(body.model, body.reasoning_effort)
     memories = (
         [MemoryItem(category=m["category"], text=m["text"]) for m in _load_memories()]
@@ -524,7 +733,7 @@ def chat_completions(body: ChatCompletionRequest) -> dict[str, Any]:
         if not body.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
         last = body.messages[-1]
-        prompt = str(last.get("content", ""))
+        prompt = _extract_text(last.get("content", ""))
         conv.messages.extend(_to_upstream_messages(body.messages[:-1]))
     else:
         if not body.messages:
@@ -561,10 +770,19 @@ def chat_completions(body: ChatCompletionRequest) -> dict[str, Any]:
                 (conv.title, conv.model, conv.reasoning_effort, json.dumps(conv.messages), time.time(), body.conversation_id),
             )
 
+    cmpl_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    if body.stream:
+        return StreamingResponse(
+            _openai_sse_stream(cmpl_id, created, result.model, result.text),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     return {
-        "id": f"chatcmpl-{uuid.uuid4().hex}",
+        "id": cmpl_id,
         "object": "chat.completion",
-        "created": int(time.time()),
+        "created": created,
         "model": result.model,
         "choices": [
             {
@@ -580,6 +798,76 @@ def chat_completions(body: ChatCompletionRequest) -> dict[str, Any]:
             "has_next_vqd_challenge": bool(result.next_vqd_challenge),
             "conversation_id": body.conversation_id,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Anthropic-compatible Messages route
+# ---------------------------------------------------------------------------
+
+@app.post("/v1/messages", response_model=None)
+def anthropic_messages(body: AnthropicMessageRequest) -> dict[str, Any] | StreamingResponse:
+    effort = _validate_model_and_effort(body.model, body.reasoning_effort)
+    if not body.messages:
+        raise HTTPException(status_code=400, detail="messages must not be empty")
+
+    memories = (
+        [MemoryItem(category=m["category"], text=m["text"]) for m in _load_memories()]
+        if body.use_memories
+        else []
+    )
+    conv = DuckAIConversation(model=body.model, reasoning_effort=effort, memories=memories)
+
+    normalized: list[dict[str, Any]] = []
+    if body.system:
+        sys_text = _extract_text(body.system)
+        if sys_text:
+            normalized.append({"role": "system", "content": sys_text})
+    for msg in body.messages:
+        normalized.append({"role": msg.get("role", "user"), "content": _extract_text(msg.get("content", ""))})
+
+    converted = _to_upstream_messages(normalized)
+    last = converted[-1]
+    if last.get("role") != "user":
+        raise HTTPException(status_code=400, detail="Last message must have role 'user'")
+    conv.messages = converted[:-1]
+    prompt = (
+        last["content"][0]["text"]
+        if isinstance(last["content"], list) and last["content"]
+        else str(last.get("content", ""))
+    )
+
+    try:
+        result = client.chat(
+            conv,
+            prompt,
+            can_use_tools=body.can_use_tools,
+            can_use_web_search=body.can_use_web_search,
+            vqd_hash=body.vqd_hash,
+        )
+    except DuckAIChallengeError as exc:
+        raise _handle_challenge_error(exc) from exc
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 502
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    msg_id = f"msg_{uuid.uuid4().hex}"
+    if body.stream:
+        return StreamingResponse(
+            _anthropic_sse_stream(msg_id, result.model, result.text),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": result.text}],
+        "model": result.model,
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
     }
 
 

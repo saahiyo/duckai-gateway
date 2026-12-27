@@ -1,6 +1,6 @@
 # Duck.ai Local API (`duckapi`)
 
-Lightweight FastAPI wrapper over Duck.ai with model selection, stateful SQLite conversations, 17 persistent memory categories, and an OpenAI-compatible `/v1/chat/completions` endpoint — zero browser or Playwright dependencies.
+Lightweight FastAPI gateway over Duck.ai with OpenAI-compatible `/v1/chat/completions`, Anthropic-compatible `/v1/messages`, SSE streaming, optional API key auth, stateful SQLite conversations, and 17 persistent memory categories — zero browser or Playwright dependencies.
 
 > **Unofficial project:** Not affiliated with, endorsed by, or supported by DuckDuckGo.
 
@@ -66,8 +66,14 @@ pytest
 - `DELETE /v1/conversations/{id}` — Delete a conversation
 - `POST /v1/conversations/{id}/chat` — Send a message (resubmits full history + reasoning parts + local memories)
 
-### OpenAI-Compatible Chat
-- `POST /v1/chat/completions` — Accepts `model`, `messages`, optional `reasoning_effort`, `conversation_id`, `use_memories`, `vqd_hash`
+### OpenAI- & Anthropic-Compatible Chat
+- `POST /v1/chat/completions` — Accepts `model`, `messages`, optional `reasoning_effort`, `conversation_id`, `use_memories`, `vqd_hash`, and `stream` (`true` emits OpenAI SSE chunks ending in `[DONE]`)
+- `POST /v1/messages` — Anthropic Messages API compatibility (`model`, `messages`, optional `system`, `max_tokens`, `stream`, `reasoning_effort`, `use_memories`, `vqd_hash`)
+
+### Security & Observability
+- Set `DUCKAPI_API_KEY` in `.env` (or environment) to protect all `/v1/*` routes with `Authorization: Bearer <key>` or `x-api-key: <key>`. Leave unset for local unauthenticated access. `/health` always stays public.
+- Every response includes an `X-Request-ID` header (echoed if provided by the client).
+- Errors return standardized OpenAI-style `{"error": {"message", "type", "code", "param"}, "request_id", "detail"}` payloads.
 
 ## Quick Examples
 

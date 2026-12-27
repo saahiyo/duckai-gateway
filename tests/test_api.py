@@ -149,3 +149,88 @@ def test_chat_completions_success_and_challenge(
     )
     assert blocked.status_code == 418
     assert blocked.json()["detail"]["error"] == "ERR_CHALLENGE"
+    assert blocked.json()["error"]["code"] == "ERR_CHALLENGE"
+    assert blocked.json()["error"]["type"] == "challenge_error"
+    assert "X-Request-ID" in blocked.headers
+
+
+def test_request_id_and_optional_api_key_auth(
+    test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    echo = test_client.get("/health", headers={"X-Request-ID": "req_custom_123"})
+    assert echo.status_code == 200
+    assert echo.headers["X-Request-ID"] == "req_custom_123"
+
+    monkeypatch.setenv("DUCKAPI_API_KEY", "secret-test-key")
+    # /health stays public
+    health = test_client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["api_key_required"] is True
+
+    # /v1/* requires matching Bearer or x-api-key
+    denied = test_client.get("/v1/models")
+    assert denied.status_code == 401
+    assert denied.json()["error"]["type"] == "authentication_error"
+
+    ok_bearer = test_client.get("/v1/models", headers={"Authorization": "Bearer secret-test-key"})
+    assert ok_bearer.status_code == 200
+
+    ok_xkey = test_client.get("/v1/models", headers={"x-api-key": "secret-test-key"})
+    assert ok_xkey.status_code == 200
+
+
+def test_openai_streaming_and_anthropic_messages(
+    test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_chat(conv, prompt, **_kwargs):
+        return SimpleNamespace(
+            model=conv.model,
+            text=f"Echo: {prompt}",
+            title="Stream",
+            memory_categories_read=[],
+            next_vqd_challenge=None,
+        )
+
+    monkeypatch.setattr(duckapp.client, "chat", fake_chat)
+
+    # OpenAI SSE streaming
+    oai_stream = test_client.post(
+        "/v1/chat/completions",
+        json={"model": "gpt-6-luna", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+    )
+    assert oai_stream.status_code == 200
+    assert "text/event-stream" in oai_stream.headers["content-type"]
+    assert "Echo: hi" in oai_stream.text
+    assert "data: [DONE]" in oai_stream.text
+
+    # Anthropic JSON
+    anth = test_client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-haiku-5-5",
+            "system": "Be brief.",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "ping"}]}],
+        },
+    )
+    assert anth.status_code == 200
+    body = anth.json()
+    assert body["type"] == "message"
+    assert body["role"] == "assistant"
+    assert body["content"][0]["text"] == "Echo: ping"
+
+    # Anthropic SSE streaming
+    anth_stream = test_client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-haiku-5-5",
+            "messages": [{"role": "user", "content": "pong"}],
+            "stream": True,
+        },
+    )
+    assert anth_stream.status_code == 200
+    assert "event: message_start" in anth_stream.text
+    assert "event: content_block_delta" in anth_stream.text
+    assert "Echo: pong" in anth_stream.text
+    assert "event: message_stop" in anth_stream.text
